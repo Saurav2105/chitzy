@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "../../lib/supabase";
 
-const ROUND_TIME = 60;
+const ROUND_TIME = 45;
 const RESULT_TIME = 4;
 
 function SkribblGame({ userId, onLeave }) {
@@ -17,6 +17,7 @@ function SkribblGame({ userId, onLeave }) {
   const [leaderboard, setLeaderboard] = useState([]);
   const [color, setColor] = useState("#222222");
   const [brushSize, setBrushSize] = useState(5);
+  const [activeTool, setActiveTool] = useState("brush");
   const [remaining, setRemaining] = useState(ROUND_TIME);
   const [resultRemaining, setResultRemaining] = useState(RESULT_TIME);
   const [loading, setLoading] = useState(false);
@@ -162,12 +163,7 @@ function SkribblGame({ userId, onLeave }) {
     loadPlayers(room.id);
     loadChat(room.id);
     loadLeaderboard(room.id);
-  }, [
-    room?.id,
-    loadPlayers,
-    loadChat,
-    loadLeaderboard
-  ]);
+  }, [room?.id, loadPlayers, loadChat, loadLeaderboard]);
 
   useEffect(() => {
     if (!room?.id) return;
@@ -239,11 +235,7 @@ function SkribblGame({ userId, onLeave }) {
       supabase.removeChannel(channel);
       channelRef.current = null;
     };
-  }, [
-    room?.id,
-    loadPlayers,
-    loadLeaderboard
-  ]);
+  }, [room?.id, loadPlayers, loadLeaderboard]);
 
   useEffect(() => {
     if (!room?.id) return;
@@ -255,12 +247,7 @@ function SkribblGame({ userId, onLeave }) {
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [
-    room?.id,
-    refreshRoom,
-    loadPlayers,
-    loadLeaderboard
-  ]);
+  }, [room?.id, refreshRoom, loadPlayers, loadLeaderboard]);
 
   useEffect(() => {
     if (!room?.id || !isChoosing) {
@@ -300,7 +287,6 @@ function SkribblGame({ userId, onLeave }) {
     loadPrivateState
   ]);
 
-  // Refresh private hints while the drawing round is active.
   useEffect(() => {
     if (!room?.id || !isDrawing) return;
 
@@ -322,7 +308,6 @@ function SkribblGame({ userId, onLeave }) {
     loadPrivateState
   ]);
 
-  // Drawing timer.
   useEffect(() => {
     if (!room?.id || !isDrawing || !state.round_started_at) {
       setRemaining(ROUND_TIME);
@@ -372,7 +357,6 @@ function SkribblGame({ userId, onLeave }) {
     loadLeaderboard
   ]);
 
-  // Result screen timer.
   useEffect(() => {
     if (!room?.id || !isRoundResult || !state.round_result_at) {
       setResultRemaining(RESULT_TIME);
@@ -422,7 +406,6 @@ function SkribblGame({ userId, onLeave }) {
     loadLeaderboard
   ]);
 
-  // Reset local state whenever a new turn or phase begins.
   useEffect(() => {
     advancingRef.current = false;
     resultAdvancingRef.current = false;
@@ -431,9 +414,9 @@ function SkribblGame({ userId, onLeave }) {
     setGuess("");
     setRemaining(ROUND_TIME);
     setResultRemaining(RESULT_TIME);
+    setActiveTool("brush");
   }, [state.turn_number, state.phase]);
 
-  // Redraw the canvas whenever strokes change.
   useEffect(() => {
     const canvas = canvasRef.current;
 
@@ -468,9 +451,19 @@ function SkribblGame({ userId, onLeave }) {
       context.clearRect(0, 0, width, height);
 
       allStrokes.forEach((stroke) => {
+        if (stroke.tool === "clear" || stroke.type === "clear") {
+          context.globalCompositeOperation = "source-over";
+          context.clearRect(0, 0, width, height);
+          return;
+        }
+
         if (!stroke.points?.length) return;
 
         context.beginPath();
+
+        context.globalCompositeOperation =
+          stroke.tool === "eraser" ? "destination-out" : "source-over";
+
         context.strokeStyle = stroke.color || "#222222";
         context.lineWidth = stroke.width || 5;
 
@@ -491,6 +484,8 @@ function SkribblGame({ userId, onLeave }) {
 
         context.stroke();
       });
+
+      context.globalCompositeOperation = "source-over";
     };
 
     resizeCanvas();
@@ -622,6 +617,7 @@ function SkribblGame({ userId, onLeave }) {
 
     const stroke = {
       id: `${userId}-${Date.now()}-${Math.random()}`,
+      tool: activeTool,
       color,
       width: brushSize,
       points: [getCanvasPoint(event)]
@@ -678,6 +674,42 @@ function SkribblGame({ userId, onLeave }) {
     } else {
       await refreshRoom(room.id);
     }
+  }
+
+  async function clearCanvas() {
+    if (!room || !isDrawer || !isDrawing || loading) return;
+
+    drawingRef.current = null;
+    setCurrentStroke(null);
+
+    const clearStroke = {
+      id: `${userId}-clear-${Date.now()}`,
+      tool: "clear",
+      points: []
+    };
+
+    setLiveStrokes((previous) => ({
+      ...previous,
+      [clearStroke.id]: clearStroke
+    }));
+
+    await broadcastStroke(clearStroke);
+
+    const { error } = await supabase.rpc(
+      "save_skribbl_strokes",
+      {
+        p_room_id: room.id,
+        p_strokes: [clearStroke]
+      }
+    );
+
+    if (error) {
+      showError(error);
+      return;
+    }
+
+    await refreshRoom(room.id);
+    setNotice("Canvas cleared for everyone!");
   }
 
   async function submitGuess(event) {
@@ -761,16 +793,12 @@ function SkribblGame({ userId, onLeave }) {
     (player) => player.has_guessed
   ).length;
 
-  const drawerResult = roundResults.find(
-    (player) => player.user_id === state.drawer_id
-  );
-
   const hintPattern =
     privateState.hint ||
     "_ ".repeat(Number(state.word_length) || 0).trim();
 
   const currentTurn = Number(state.turn_number || state.round_number || 1);
-  const totalTurns = Number(state.total_turns || players.length * 5);
+  const totalTurns = Number(state.total_turns || players.length * 3);
 
   const winner = leaderboard.length ? leaderboard[0] : null;
 
@@ -948,13 +976,27 @@ function SkribblGame({ userId, onLeave }) {
                     </label>
 
                     <button
-                      onClick={() => {
-                        setLiveStrokes({});
-                        setNotice("Clear is available in the next round.");
-                      }}
                       type="button"
+                      className={activeTool === "brush" ? "active" : ""}
+                      onClick={() => setActiveTool("brush")}
                     >
-                      Clear preview
+                      ✏️ Brush
+                    </button>
+
+                    <button
+                      type="button"
+                      className={activeTool === "eraser" ? "active" : ""}
+                      onClick={() => setActiveTool("eraser")}
+                    >
+                      🧽 Eraser
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={clearCanvas}
+                      disabled={loading}
+                    >
+                      🗑️ Clear Canvas
                     </button>
                   </div>
                 )}
